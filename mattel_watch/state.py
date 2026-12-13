@@ -49,6 +49,10 @@ class State:
         if 'reminded_for' not in {row[1] for row in self.db.execute('PRAGMA table_info(launch_watches)')}:
             # Launch time a reminder was sent for; a rescheduled launch gets a new reminder.
             self.db.execute("ALTER TABLE launch_watches ADD COLUMN reminded_for TEXT")
+        if 'restock_state' not in {row[1] for row in self.db.execute('PRAGMA table_info(products)')}:
+            # Restock outbox: '' (nothing to send), 'pending' or 'sending'; restock_at is the last notice time.
+            self.db.execute("ALTER TABLE products ADD COLUMN restock_state TEXT NOT NULL DEFAULT ''")
+            self.db.execute("ALTER TABLE products ADD COLUMN restock_at REAL NOT NULL DEFAULT 0")
         self.db.commit()
 
     @contextmanager
@@ -80,6 +84,8 @@ class State:
                             "detail='Process stopped during checkout; inspect order history before any manual action', "
                             "revision=revision+1 WHERE purchase_state='in_progress'")
             self.db.execute("UPDATE products SET alert_state='uncertain' WHERE alert_state='sending'")
+            # A restock notice interrupted mid-send may have gone out; it is not sent twice.
+            self.db.execute("UPDATE products SET restock_state='' WHERE restock_state='sending'")
 
     def observe(self, products, scope):
         """Atomic: every configured source succeeds before baseline/diff is stored."""
@@ -92,7 +98,7 @@ class State:
             first = setting is None
             if first:
                 self.db.execute("INSERT INTO settings VALUES ('scope', ?)", (scope,))
-            new = 0
+            new = restocks = 0
             for p in products:
                 payload = json.dumps(p.to_json(), ensure_ascii=False)
                 row = self.row(p.id)
@@ -111,6 +117,12 @@ class State:
                             v.price_cents = price_map.get(v.id)
                         payload = json.dumps(p.to_json(), ensure_ascii=False)
                     self.db.execute("UPDATE products SET payload=?, last_seen=CURRENT_TIMESTAMP WHERE id=?", (payload, p.id))
+                    # A known product going from sold out to in stock. A pending product is
+                    # already announced by the new-product / launch path.
+                    if (p.available and not old.available and p.eligible()
+                            and row['purchase_state'] != 'pending' and row['restock_state'] == ''):
+                        self.db.execute("UPDATE products SET restock_state='pending' WHERE id=?", (p.id,))
+                        restocks += 1
                 else:
                     base = first or not p.eligible()
                     self.db.execute("INSERT INTO products (id,payload,baseline,alert_state,purchase_state) VALUES (?,?,?,?,?)",
@@ -118,7 +130,7 @@ class State:
                                      'baseline' if base else 'pending'))
                     if not base:
                         new += 1
-        return {"baseline": first, "new_products": new, "observed": len(products)}
+        return {"baseline": first, "new_products": new, "restocks": restocks, "observed": len(products)}
 
     def row(self, pid):
         return self.db.execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone()
@@ -149,6 +161,18 @@ class State:
     def finish_purchase(self, pid, status, detail):
         with self.db:
             self.db.execute("UPDATE products SET purchase_state=?,detail=?,revision=revision+1 WHERE id=?", (status, detail, pid))
+
+    def restocks(self):
+        return self.db.execute("SELECT * FROM products WHERE restock_state='pending' ORDER BY first_seen,id").fetchall()
+
+    def claim_restock(self, pid):
+        with self.transaction():
+            return self.db.execute("UPDATE products SET restock_state='sending' WHERE id=? AND restock_state='pending'", (pid,)).rowcount == 1
+
+    def finish_restock(self, pid, state='', at=None):
+        """Close (or re-queue) a restock notice; `at` records when one was sent."""
+        with self.db:
+            self.db.execute("UPDATE products SET restock_state=?, restock_at=COALESCE(?, restock_at) WHERE id=?", (state, at, pid))
 
     def edit_done(self, pid, revision):
         with self.db:
@@ -226,7 +250,7 @@ class State:
                             (pid,status,next_check))
 
     def audit_queue(self, now):
-        rows=self.db.execute("SELECT p.payload, i.product_id AS inspected FROM products p "
+        rows=self.db.execute("SELECT p.payload, i.product_id AS inspected, i.next_check FROM products p "
                              "LEFT JOIN inspections i ON i.product_id=p.id "
                              "WHERE p.baseline=1 AND p.purchase_state='baseline' AND (i.product_id IS NULL OR i.next_check<=?)", (now,))
         watched = {row[0] for row in self.db.execute('SELECT handle FROM launch_watches')}
@@ -234,7 +258,10 @@ class State:
         for row in rows:
             p=Product.from_json(json.loads(row['payload']))
             if p.eligible() and p.handle not in watched:
-                queued.append(((0 if row['inspected'] is None else 1, *discovery_priority(p)), p))
+                # Never-inspected pages go first, by catalogue hints. Rechecks then go to the page
+                # that has waited longest, so one page that keeps failing cannot hold the front.
+                queued.append(((0, 0, *discovery_priority(p)) if row['inspected'] is None else
+                               (1, row['next_check'], *discovery_priority(p)), p))
         return [p for _, p in sorted(queued, key=lambda item: item[0])]
 
     def next_audit_product(self, now):

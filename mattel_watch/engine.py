@@ -1,7 +1,7 @@
 import logging
 from datetime import datetime, timezone
 from .catalog import CatalogError
-from .telegram import DeliveryError, health_message, summary_message
+from .telegram import DeliveryError, health_message, summary_message, restock_summary_message
 from .config import launch_time
 from .launch_inspector import LaunchInspector
 from .discovery import discovery_hint
@@ -11,6 +11,8 @@ REMIND_SECONDS = 600  # "Launching in 10 min" reminder lead time.
 # Inspection reasons meaning the page could not be read at all, as opposed to a readable unclear page.
 BLOCKED_REASONS = ('Verification or access challenge', 'Product document returned HTTP', 'No document response',
                    'Navigation timed out', 'Browser page inspection failed', 'Browser navigated outside')
+RESTOCK_COOLDOWN_SECONDS = 6 * 3600  # A product flapping in and out of stock is announced once per window.
+RESTOCK_INDIVIDUAL = 5  # More restocks than this in one scan share a single list message.
 UNVERIFIED = 'Stock shows available, but the page could not be checked, so it may still be on a timer. Open it to confirm.'
 
 
@@ -44,6 +46,7 @@ class Engine:
                 if not p.eligible() or self.state.watched_handle(p.handle):
                     continue
                 self._process(p)
+            self._restocks()
         self.record_scan_success()
         self.scan_launches()
         self.scan_discovery()
@@ -109,6 +112,67 @@ class Engine:
         self._edit_status(pid)
         if ready and alerted:
             self._ping(pid)
+
+    def _restocks(self):
+        """Announce known products that came back in stock, from catalogue data alone."""
+        now = self.clock().timestamp()
+        due = []
+        for row in self.state.restocks():
+            if now - row['restock_at'] < RESTOCK_COOLDOWN_SECONDS:
+                self.state.finish_restock(row['id'])
+            else:
+                due.append(row['id'])
+        for pid in due[:RESTOCK_INDIVIDUAL]:
+            self._restock(pid)
+        rest = due[RESTOCK_INDIVIDUAL:]
+        if rest:
+            # A sale or a store-wide refresh: one list instead of a flood of messages.
+            items = [(p.title, p.url) for p in map(self.state.product, rest)]
+            sent = self._post(restock_summary_message(items))
+            for pid in rest:
+                self.state.finish_restock(pid, at=self.clock().timestamp() if sent else None)
+
+    def _restock(self, pid):
+        row = self.state.row(pid)
+        p = self.state.product(pid)
+        if row['purchase_state'] == 'pending':
+            self.state.finish_restock(pid)  # The launch / new-product path announces it.
+            return
+        try:
+            p = self.catalog.details(p)  # Fresh stock and verified prices.
+            self.state.save_product(p)
+        except CatalogError:
+            log.warning('Restock %s: price refresh failed; announcing from catalogue data', p.handle)
+        if not p.available:
+            self.state.finish_restock(pid)  # Sold out again before it could be announced.
+            return
+        # The page check only improves the wording and finds launch timers. A blocked or
+        # unreadable page never holds back the notice.
+        self._inspect(p)
+        now = self.clock().timestamp()
+        if row['purchase_state'] == 'baseline' and self.state.auto_watch(p, now):
+            # Stock was loaded ahead of a timed launch: follow it as a launch instead.
+            watch = next(w for w in self.state.watches() if w['handle'] == p.handle)
+            self.state.update_watch(p.handle, self._next_watch_check(watch, now), 'scheduled')
+            self._process(p, detail_ok=True, inspected=True)
+            self.state.finish_restock(pid, at=now)
+            return
+        if p.launch_at and now < launch_time(p.launch_at).timestamp():
+            detail = 'Stock is loaded, but the page shows a launch timer. It cannot be bought before the launch time.'
+        elif p.launch_check in {'no_timer', 'scheduled'} and p.ui_buyable is True:
+            detail = 'Available now: add it to your cart yourself'
+        else:
+            detail = 'Stock shows available, but the page could not be checked. Open it to confirm.'
+        if not self.state.claim_restock(pid):
+            return
+        try:
+            self.notifier.restock(row['alert_id'] if row['alert_state'] == 'sent' else None, p, detail)
+        except DeliveryError as exc:
+            # A timeout may have delivered it, so it is not resent; a clear rejection is retried next scan.
+            self.state.finish_restock(pid, '' if exc.ambiguous else 'pending', now if exc.ambiguous else None)
+            log.warning('Restock notice for %s %s', p.handle, 'uncertain; not resent' if exc.ambiguous else 'rejected; retried next scan')
+        else:
+            self.state.finish_restock(pid, at=now)
 
     def _ping(self, pid):
         # Telegram edits are silent, so "available now" is also sent as a reply to the earlier alert.

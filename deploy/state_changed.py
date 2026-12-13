@@ -2,7 +2,8 @@
 
 Every scan rewrites timestamps (last_seen, next check times), so the database file
 always differs. Committing that every five minutes would bloat the repository, so
-only alert/watch/product changes count; timing-only changes are saved every 6 hours.
+only alert/watch/product changes and finished page checks count; other timing-only
+changes are saved every 6 hours.
 """
 import hashlib
 import sqlite3
@@ -14,12 +15,15 @@ from pathlib import Path
 
 STATE = "state/state.sqlite3"
 REFRESH_SECONDS = 6 * 3600
-# Columns that matter; timing columns (last_seen, check_after, next_check) are left out.
+# Columns that matter; timing columns (last_seen, check_after) are left out. Page checks
+# (inspections) are kept: each run starts from the committed file, so an unsaved check is
+# repeated by the next run and the recheck queue never moves on.
 TABLES = (
     ("settings", ("key", "value"), "key"),
     ("products", ("id", "baseline", "alert_state", "alert_id", "purchase_state", "detail",
-                  "revision", "edited_revision"), "id"),
+                  "revision", "edited_revision", "restock_state", "restock_at"), "id"),
     ("launch_watches", ("handle", "launch_at", "product_id", "enabled", "phase", "source", "reminded_for"), "handle"),
+    ("inspections", ("product_id", "status", "next_check"), "product_id"),
 )
 
 

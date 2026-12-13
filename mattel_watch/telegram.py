@@ -53,6 +53,25 @@ def ready_message(product, detail=""):
     return body + f'\n<a href="{escape(product.url, quote=True)}">Open product</a>'
 
 
+def restock_message(product, detail=""):
+    prices = [v.price_cents for v in product.variants if v.price_cents is not None]
+    body = f"🔄 <b>Back in stock</b>\n<b>{escape(product.title[:500])}</b>"
+    if product.currency and prices:
+        low, high = min(prices), max(prices)
+        body += f"\nPrice per unit: {product.currency} {low / 100:.2f}" + (f"–{high / 100:.2f}" if high != low else "")
+    if detail:
+        body += "\n" + escape(detail[:1000])
+    return body + f'\n<a href="{escape(product.url, quote=True)}">Open product</a>'
+
+
+def restock_summary_message(items):
+    lines = [f"🔄 <b>Back in stock: {len(items)} more products</b>"]
+    lines += [f'• <a href="{escape(url, quote=True)}">{escape(title[:100])}</a>' for title, url in items[:15]]
+    if len(items) > 15:
+        lines.append(f"• …and {len(items) - 15} more")
+    return "\n".join(lines)
+
+
 def reminder_message(product, minutes):
     at = launch_time(product.launch_at)
     return (f"⏰ <b>Launching in {minutes} min — get ready</b>\n<b>{escape(product.title[:500])}</b>"
@@ -144,6 +163,13 @@ class Telegram:
             payload["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
         self._call("sendMessage", payload)
 
+    def restock(self, reply_to, product, detail=""):
+        payload = {"chat_id": self.chat_id, "text": restock_message(product, detail), "parse_mode": "HTML",
+                   "reply_markup": buttons(product)}
+        if reply_to:
+            payload["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
+        self._call("sendMessage", payload)
+
     def post(self, text):
         self._call("sendMessage", {"chat_id": self.chat_id, "text": text, "parse_mode": "HTML",
                                    "link_preview_options": {"is_disabled": True}})
@@ -186,6 +212,10 @@ class ConsoleTelegram:
 
     def notify(self, reply_to, product, detail=""):
         print(json.dumps({"offline_available_now": reply_to, "product": product.title, "detail": detail}))
+
+    def restock(self, reply_to, product, detail=""):
+        self.count += 1
+        print(json.dumps({"offline_restock": reply_to, "product": product.title, "detail": detail}))
 
     def post(self, text):
         print(json.dumps({"offline_post": text}, ensure_ascii=False))
