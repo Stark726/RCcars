@@ -13,7 +13,6 @@ build/
 dist/
 
 # Kept on this PC only; not needed by the GitHub workflow.
-README.md
 TEST_REPORT.md
 config.example.json
 pyproject.toml
